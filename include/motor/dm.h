@@ -13,7 +13,11 @@ namespace motor {
     class dm {
     public:
         dm() = delete;
-        ~dm() = default;
+        dm(const dm &) = delete;
+        dm &operator=(const dm &) = delete;
+        dm(dm &&) = delete;
+        dm &operator=(dm &&) = delete;
+        ~dm();
 
         enum control_mode_e {
             MIT, POSITION_SPEED, SPEED
@@ -50,20 +54,21 @@ namespace motor {
         bsp_status_t enable() const;
         bsp_status_t disable() const;
         // MIT Control
-        void control(float position, float speed, float Kp, float Kd, float torque) const;
+        bsp_status_t control(float position, float speed, float Kp, float Kd, float torque) const;
         // Position Speed Control
-        void control(float position, float speed) const;
+        bsp_status_t control(float position, float speed) const;
         // Speed Control
-        void control(float speed) const;
+        bsp_status_t control(float speed) const;
 
         [[nodiscard]] feedback_t state() const;
 
         [[nodiscard]] const param_t *get_param() const { return &param; }
 
         char name[16] = { };
-        uint16_t ctrl_id, feedback_id;
+        uint16_t ctrl_id = 0, feedback_id = 0;
         feedback_t feedback = feedback_t();
     private:
         param_t param;
+        bool registered = false;
     };
 }

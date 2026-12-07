@@ -15,7 +15,11 @@ namespace motor {
     class gyj {
     public:
         gyj() = delete;
-        ~gyj() = default;
+        gyj(const gyj &) = delete;
+        gyj &operator=(const gyj &) = delete;
+        gyj(gyj &&) = delete;
+        gyj &operator=(gyj &&) = delete;
+        ~gyj();
 
         enum mode_e {
             DISABLE = 0b000,
@@ -72,6 +76,7 @@ namespace motor {
         int16_t output = 0;
     private:
         param_t param {};
+        bool registered = false;
         void clear_output();
         bsp_status_t submit_mode(mode_e mode, bool have_feedback);
     };

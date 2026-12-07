@@ -34,7 +34,11 @@ namespace motor {
     class dji {
     public:
         dji() = delete;
-        ~dji() = default;
+        dji(const dji &) = delete;
+        dji &operator=(const dji &) = delete;
+        dji(dji &&) = delete;
+        dji &operator=(dji &&) = delete;
+        ~dji();
 
         enum control_mode_e {
             VOLTAGE, CURRENT
@@ -98,6 +102,7 @@ namespace motor {
 
         [[nodiscard]] float predict_power(float val) const;
         [[nodiscard]] feedback_t state() const;
+        void check_timeout(uint32_t cur_ms);
 
         float ratio = 0;
         char name[16] = { };
@@ -114,6 +119,7 @@ namespace motor {
         param_t param {};
         uint16_t lst_angle = 0;
         bool feedback_received = false;
+        bool registered = false;
 
         static constexpr uint16_t encoder_resolution = 8192;
         static constexpr float two_pi = 6.28318530717958647692f;
