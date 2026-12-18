@@ -1,6 +1,6 @@
 #include "motor/gyj.h"
 
-#include "device_registry.h"
+#include "common.h"
 
 #include "bsp/can.h"
 #include "bsp/sys.h"
@@ -11,7 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
+#include <iterator>
 
 #include "cmsis_os2.h"
 
@@ -19,95 +19,60 @@ using namespace motor;
 
 #define TASK_STACK_SIZE 512
 
-#define ID_COUNT 2
+static constexpr uint16_t feedback_base = 0xf0;
 static constexpr uint16_t ctrl_id_map[] = { 0xaf, 0xae };
+static constexpr size_t group_count = std::size(ctrl_id_map);
 
-static uint8_t id_trans(uint16_t x) {
-    for (uint8_t i = 0; i < ID_COUNT; i++)
-        if (ctrl_id_map[i] == x) return i;
-    return 0;
-}
-
-static internal::device_registry<gyj, GYJ_MOTOR_LIMIT> registry;
-static bool ctrl_id_used[BSP_CAN_DEVICE_COUNT][ID_COUNT];
-static uint8_t can_tx_buf[BSP_CAN_DEVICE_COUNT][ID_COUNT][8];
+static gyj *devices[BSP_CAN_DEVICE_COUNT][GYJ_MOTOR_LIMIT];
+static bool ctrl_id_used[BSP_CAN_DEVICE_COUNT][group_count];
+static uint8_t can_tx_buf[BSP_CAN_DEVICE_COUNT][group_count][8];
 
 // ── FreeRTOS 任务 ────────────────────────────────────────────────────────────
 
-static bool inited = false;
 [[noreturn]] static void task(void *args);
 static StaticTask_t task_buffer;
 static StackType_t task_stack[TASK_STACK_SIZE];
 static TaskHandle_t task_handle = nullptr;
 
-static void copy_motor_name(char (&dst)[16], const char *src) {
-    size_t i = 0;
-    if (src != nullptr) {
-        while (i + 1 < sizeof(dst) && src[i] != '\0') {
-            dst[i] = src[i];
-            ++i;
-        }
-    }
-    dst[i] = '\0';
-}
-
 gyj::gyj(const char *name, const param_t &param, float ratio)
     : ratio(ratio), param(param)
 {
-    copy_motor_name(this->name, name);
-    ctrl_id     = param.id < 4 ? 0xaf : 0xae;
-    feedback_id = static_cast<uint16_t>(0xf0 + param.id);
-}
-
-gyj::~gyj() {
-    if (!registered) return;
-    const bool lock = xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED;
-    const unsigned long state = lock ? bsp_sys_enter_critical() : 0UL;
-    clear_output();
-    if (lock) bsp_sys_exit_critical(state);
-    registry.remove(param.port, this);
+    internal::copy_name(this->name, name);
+    ctrl_id     = ctrl_id_map[param.id < 4 ? 0 : 1];
+    feedback_id = static_cast<uint16_t>(feedback_base + param.id);
 }
 
 void gyj::update(float val) {
     if (!std::isfinite(val)) val = 0.0f;
     const auto next_output = static_cast<int16_t>(
         std::clamp(val, -32768.0f, 32767.0f));
-    const uint8_t cid = id_trans(ctrl_id);
-    const uint8_t mid = param.id < 4 ? param.id : param.id - 4;
     const unsigned long state = bsp_sys_enter_critical();
-    if (!enabled) {
+    if (!enabled || tx == nullptr) {
         bsp_sys_exit_critical(state);
         return;
     }
     output = next_output;
-    can_tx_buf[param.port][cid][mid << 1]       = output >> 8;
-    can_tx_buf[param.port][cid][(mid << 1) | 1] = output & 0xff;
+    tx[0] = output >> 8;
+    tx[1] = output & 0xff;
     bsp_sys_exit_critical(state);
 }
 
 void gyj::clear_output() {
-    const uint8_t cid = id_trans(ctrl_id);
-    const uint8_t mid = param.id < 4 ? param.id : param.id - 4;
     output = 0;
-    can_tx_buf[param.port][cid][mid << 1]       = 0;
-    can_tx_buf[param.port][cid][(mid << 1) | 1] = 0;
+    if (tx == nullptr) return;
+    tx[0] = 0;
+    tx[1] = 0;
 }
 
 bsp_status_t gyj::enable() {
     const unsigned long state = bsp_sys_enter_critical();
     const auto status = submit_mode(param.mode, param.have_feedback);
-    if (status == BSP_STATUS_OK) enabled = param.mode != DISABLE;
     bsp_sys_exit_critical(state);
     return status;
 }
 
 bsp_status_t gyj::disable() {
-    const unsigned long state = bsp_sys_enter_critical();
-    enabled = false;
-    clear_output();
-    const auto status = submit_mode(DISABLE, false);
-    bsp_sys_exit_critical(state);
-    return status;
+    return set_mode(DISABLE, false, false);
 }
 
 void gyj::clear() {
@@ -126,10 +91,10 @@ gyj::feedback_t gyj::state() const {
 
 static uint8_t mode_data[BSP_CAN_DEVICE_COUNT][8];
 
-bsp_status_t gyj::set_mode(mode_e m, bool have_feedback, bool modified) {
+bsp_status_t gyj::set_mode(mode_e m, bool have_feedback, bool save) {
     const unsigned long state = bsp_sys_enter_critical();
     const auto status = submit_mode(m, have_feedback);
-    if (status == BSP_STATUS_OK && modified) {
+    if (status == BSP_STATUS_OK && save) {
         param.mode = m;
         param.have_feedback = have_feedback;
     }
@@ -138,21 +103,33 @@ bsp_status_t gyj::set_mode(mode_e m, bool have_feedback, bool modified) {
 }
 
 bsp_status_t gyj::submit_mode(mode_e mode, bool have_feedback) {
+    if (tx == nullptr || mode < DISABLE || mode > POSITION_LOOP) return BSP_STATUS_ERROR;
+    if (mode == DISABLE) {
+        enabled = false;
+        clear_output();
+    }
+
     auto &data = mode_data[param.port];
     const uint8_t previous = data[param.id];
     data[param.id] = (have_feedback << 3) | (mode & 0x07);
     const auto status = bsp_can_send(param.port, 0x0a, data, sizeof(data));
-    if (status != BSP_STATUS_OK) data[param.id] = previous;
+    if (status != BSP_STATUS_OK) {
+        data[param.id] = previous;
+    } else if (mode != DISABLE) {
+        if ((previous & 0x07) != mode) clear_output();
+        enabled = true;
+    }
     return status;
 }
 
 void gyj::decoder(bsp_can_e device, uint32_t id, const uint8_t *data, size_t len) {
-    if (!data || len != 8) return;
+    const uint32_t idx = id - feedback_base;
+    if (!data || len != 8 || static_cast<unsigned>(device) >= BSP_CAN_DEVICE_COUNT ||
+        idx >= GYJ_MOTOR_LIMIT) return;
 
-    gyj *p = registry.find_by_feedback_id(device, static_cast<uint16_t>(id));
+    gyj *p = devices[device][idx];
     if (!p) return;
 
-    // CAN 数据来自外设，错误 ID 只丢弃该帧，不能按程序不变量处理。
     if (data[0] >> 4 != p->param.id) return;
 
     feedback_t next{};
@@ -161,7 +138,6 @@ void gyj::decoder(bsp_can_e device, uint32_t id, const uint8_t *data, size_t len
     next.raw.angle   = static_cast<int16_t>(data[5] << 8 | data[6]);
     next.raw.temp    = data[7];
 
-    // 协议单位尚未定义，保持原始计数语义，避免伪造 rad/rad/s 单位。
     next.angle     = next.raw.angle;
     next.speed     = next.raw.speed;
     next.current   = next.raw.current;
@@ -174,30 +150,30 @@ void gyj::decoder(bsp_can_e device, uint32_t id, const uint8_t *data, size_t len
 
 bsp_status_t gyj::init() {
     BSP_ASSERT(!bsp_sys_in_isr());
-    if (!registered) {
-        BSP_ASSERT(std::isfinite(ratio) && ratio > 0.f);
-        BSP_ASSERT(0 <= param.port && param.port < BSP_CAN_DEVICE_COUNT);
-        BSP_ASSERT(param.id < GYJ_MOTOR_LIMIT);
-        BSP_ASSERT(registry.add(param.port, this));
-        const unsigned long state = bsp_sys_enter_critical();
-        ctrl_id_used[param.port][id_trans(ctrl_id)] = true;
-        bsp_sys_exit_critical(state);
+    BSP_ASSERT(std::isfinite(ratio) && ratio > 0.f);
+    BSP_ASSERT(0 <= param.port && param.port < BSP_CAN_DEVICE_COUNT);
+    BSP_ASSERT(param.id < GYJ_MOTOR_LIMIT);
+    BSP_ASSERT(feedback_id == feedback_base + param.id);
+    const uint8_t group = param.id / 4;
+    const uint8_t slot = param.id % 4;
+    const unsigned long state = bsp_sys_enter_critical();
+    BSP_ASSERT(devices[param.port][param.id] == nullptr);
+    tx = &can_tx_buf[param.port][group][slot * 2];
+    devices[param.port][param.id] = this;
+    ctrl_id_used[param.port][group] = true;
+    bsp_sys_exit_critical(state);
 
-        vTaskSuspendAll();
-        if (!inited) {
-            task_handle = xTaskCreateStatic(
-                task, "motor::gyj", TASK_STACK_SIZE, nullptr,
-                osPriorityHigh, task_stack, &task_buffer
-            );
-            inited = task_handle != nullptr;
-        }
-        (void) xTaskResumeAll();
-        BSP_ASSERT(inited);
-
-        BSP_ASSERT(bsp_can_set_callback(param.port, feedback_id, decoder) == BSP_STATUS_OK);
-        registered = true;
-        logger::info("motor '%s' inited", name);
+    BSP_ASSERT(bsp_can_set_callback(param.port, feedback_id, decoder) == BSP_STATUS_OK);
+    vTaskSuspendAll();
+    if (task_handle == nullptr) {
+        task_handle = xTaskCreateStatic(
+            task, "motor::gyj", TASK_STACK_SIZE, nullptr,
+            osPriorityHigh, task_stack, &task_buffer
+        );
     }
+    (void) xTaskResumeAll();
+    BSP_ASSERT(task_handle != nullptr);
+    logger::info("motor '%s' inited", name);
     return enable();
 }
 
@@ -206,14 +182,9 @@ static void task(void *args) {
     TickType_t lst_wkup = xTaskGetTickCount();
     for (;;) {
         for (uint8_t i = 0; i < BSP_CAN_DEVICE_COUNT; i++) {
-            if (!registry.cnt[i]) continue;
-            for (uint8_t j = 0; j < ID_COUNT; j++) {
+            for (size_t j = 0; j < group_count; ++j) {
                 if (!ctrl_id_used[i][j]) continue;
-                uint8_t frame[8];
-                const unsigned long state = bsp_sys_enter_critical();
-                std::memcpy(frame, can_tx_buf[i][j], sizeof(frame));
-                bsp_sys_exit_critical(state);
-                bsp_can_send(static_cast<bsp_can_e>(i), ctrl_id_map[j], frame, 8);
+                (void) bsp_can_send(static_cast<bsp_can_e>(i), ctrl_id_map[j], can_tx_buf[i][j], 8);
             }
         }
         vTaskDelayUntil(&lst_wkup, pdMS_TO_TICKS(5));

@@ -38,7 +38,6 @@ namespace motor {
         dji &operator=(const dji &) = delete;
         dji(dji &&) = delete;
         dji &operator=(dji &&) = delete;
-        ~dji();
 
         enum control_mode_e {
             VOLTAGE, CURRENT
@@ -80,7 +79,6 @@ namespace motor {
             uint32_t timestamp;
         };
 
-        // timeout_ms 默认为 -1, 即不设超时时间; 若不为 -1, 则在电机离线或 update 超时时, output 将被强制设为 0
         dji(const char *name, const model_e &model, const param_t &param);
         dji(const char *name, const model_e &model, const param_t &param, int timeout_ms);
         dji(const char *name, const model_e &model, const param_t &param, int timeout_ms, float ratio);
@@ -89,11 +87,9 @@ namespace motor {
         static void decoder(bsp_can_e device, uint32_t id, const uint8_t *data, size_t len);
 
         void init();
-        // Explicitly reset output and feedback history, including accumulated rounds.
         void clear();
 
         void enable();
-        // Stop output without discarding measured feedback.
         void disable();
 
         // 考虑到有电压控制 6020 的需求, 这里 update 的值是发给电机的原始值, 不会重新映射
@@ -119,11 +115,14 @@ namespace motor {
         param_t param {};
         uint16_t lst_angle = 0;
         bool feedback_received = false;
-        bool registered = false;
+        uint8_t *tx = nullptr;
+        uint32_t init_ms = 0;
 
         static constexpr uint16_t encoder_resolution = 8192;
         static constexpr float two_pi = 6.28318530717958647692f;
 
+        [[noreturn]] static void task(void *args);
+        void check_timeout_locked(uint32_t now_ms);
         void update_round(uint16_t raw_angle);
         void clear_output();
     };

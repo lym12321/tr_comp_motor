@@ -17,7 +17,6 @@ namespace motor {
         dm &operator=(const dm &) = delete;
         dm(dm &&) = delete;
         dm &operator=(dm &&) = delete;
-        ~dm();
 
         enum control_mode_e {
             MIT, POSITION_SPEED, SPEED
@@ -69,6 +68,5 @@ namespace motor {
         feedback_t feedback = feedback_t();
     private:
         param_t param;
-        bool registered = false;
     };
 }

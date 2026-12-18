@@ -1,6 +1,6 @@
 #include "motor/dji.h"
 
-#include "device_registry.h"
+#include "common.h"
 
 #include "bsp/can.h"
 #include "bsp/sys.h"
@@ -11,7 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
+#include <iterator>
 
 #include "cmsis_os2.h"
 
@@ -75,38 +75,20 @@ constexpr dji::power_param_t M2006_DEFAULT_POWER_PARAM = {
 };
 
 
-#define ID_COUNT 5
+static constexpr uint16_t feedback_base = 0x201;
 static constexpr uint16_t ctrl_id_map[] = { 0x2ff, 0x1ff, 0x2fe, 0x1fe, 0x200 };
+static constexpr size_t group_count = std::size(ctrl_id_map);
 
-static uint8_t id_trans(uint16_t x) {
-    for (uint8_t i = 0; i < ID_COUNT; i++)
-        if (ctrl_id_map[i] == x) return i;
-    return 0;
-}
-
-static internal::device_registry<dji, DJI_MOTOR_LIMIT> registry;
-static bool ctrl_id_used[BSP_CAN_DEVICE_COUNT][ID_COUNT];
-static uint8_t ctrl_slot_used[BSP_CAN_DEVICE_COUNT][ID_COUNT];
-static uint8_t can_tx_buf[BSP_CAN_DEVICE_COUNT][ID_COUNT][8];
+static dji* devices[BSP_CAN_DEVICE_COUNT][0x20b - feedback_base + 1];
+static uint8_t device_count[BSP_CAN_DEVICE_COUNT];
+static uint8_t ctrl_slots[BSP_CAN_DEVICE_COUNT][group_count];
+static uint8_t can_tx_buf[BSP_CAN_DEVICE_COUNT][group_count][8];
 
 
 // FreeRTOS Task
-static bool inited = false;
-[[noreturn]] static void task(void* args);
 static StaticTask_t task_buffer;
 static BSP_DTCM_BSS StackType_t task_stack[TASK_STACK_SIZE];
 static TaskHandle_t task_handle = nullptr;
-
-static void copy_motor_name(char (&dst)[16], const char* src) {
-    size_t i = 0;
-    if (src != nullptr) {
-        while (i + 1 < sizeof(dst) && src[i] != '\0') {
-            dst[i] = src[i];
-            ++i;
-        }
-    }
-    dst[i] = '\0';
-}
 
 
 dji::dji(const char* name, const model_e& model, const param_t& param)
@@ -130,7 +112,7 @@ dji::dji(const char* name, const model_e& model, const param_t& param,
     : ratio(ratio), power_param(power_param), timeout_ms(timeout_ms),
       model(model), param(param)
 {
-    copy_motor_name(this->name, name);
+    internal::copy_name(this->name, name);
     switch (model) {
     case GM6020:
         ctrl_id = param.mode == VOLTAGE ? (param.id < 5 ? 0x1ff : 0x2ff)
@@ -146,20 +128,6 @@ dji::dji(const char* name, const model_e& model, const param_t& param,
         break;
     }
 }
-
-dji::~dji() {
-    if (!registered) return;
-    const uint8_t cid = id_trans(ctrl_id);
-    const uint8_t slot_bit = static_cast<uint8_t>(1u << ((param.id < 5 ? param.id : param.id - 4) - 1));
-    const bool lock = xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED;
-    const unsigned long state = lock ? bsp_sys_enter_critical() : 0UL;
-    clear_output();
-    ctrl_slot_used[param.port][cid] = static_cast<uint8_t>(ctrl_slot_used[param.port][cid] & ~slot_bit);
-    if (ctrl_slot_used[param.port][cid] == 0) ctrl_id_used[param.port][cid] = false;
-    if (lock) bsp_sys_exit_critical(state);
-    registry.remove(param.port, this);
-}
-
 
 void dji::update(float val) {
     // 控制链路的运行时异常不能让整机停在断言中，非有限输入按零输出处理。
@@ -184,17 +152,15 @@ void dji::update(float val) {
         break;
     }
 
-    const uint8_t cid = id_trans(ctrl_id);
-    const uint8_t mid = param.id < 5 ? param.id : param.id - 4;
     const unsigned long state = bsp_sys_enter_critical();
-    if (!enabled) {
+    if (!enabled || tx == nullptr) {
         bsp_sys_exit_critical(state);
         return;
     }
     output = next_output;
     lst_update_time = bsp_time_get_ms();
-    can_tx_buf[param.port][cid][(mid - 1) << 1]       = output >> 8;
-    can_tx_buf[param.port][cid][((mid - 1) << 1) | 1] = output & 0xff;
+    tx[0] = output >> 8;
+    tx[1] = output & 0xff;
     bsp_sys_exit_critical(state);
 }
 
@@ -216,11 +182,10 @@ void dji::disable() {
 // }
 
 void dji::clear_output() {
-    const uint8_t cid = id_trans(ctrl_id);
-    const uint8_t mid = param.id < 5 ? param.id : param.id - 4;
     output = 0;
-    can_tx_buf[param.port][cid][(mid - 1) << 1]       = 0;
-    can_tx_buf[param.port][cid][((mid - 1) << 1) | 1] = 0;
+    if (tx == nullptr) return;
+    tx[0] = 0;
+    tx[1] = 0;
 }
 
 void dji::clear() {
@@ -259,9 +224,11 @@ dji::feedback_t dji::state() const {
 }
 
 void dji::decoder(bsp_can_e device, uint32_t id, const uint8_t* data, size_t len) {
-    if (!data || len != 8) return;
+    const uint32_t idx = id - feedback_base;
+    if (!data || len != 8 || static_cast<unsigned>(device) >= BSP_CAN_DEVICE_COUNT ||
+        idx >= std::size(devices[0])) return;
 
-    dji* p = registry.find_by_feedback_id(device, static_cast<uint16_t>(id));
+    dji* p = devices[device][idx];
     if (!p) return;
 
     const auto raw_angle = static_cast<uint16_t>(data[0] << 8 | data[1]);
@@ -315,10 +282,6 @@ void dji::decoder(bsp_can_e device, uint32_t id, const uint8_t* data, size_t len
 
 void dji::init() {
     BSP_ASSERT(!bsp_sys_in_isr());
-    if (registered) {
-        enable();
-        return;
-    }
     BSP_ASSERT(std::isfinite(ratio) && ratio > 0.f && timeout_ms >= -1);
     BSP_ASSERT(
         std::isfinite(power_param.k0) && std::isfinite(power_param.k1) &&
@@ -340,66 +303,68 @@ void dji::init() {
         BSP_ASSERT(false);
     }
 
-    const uint8_t cid = id_trans(ctrl_id);
-    const uint8_t slot_bit = static_cast<uint8_t>(1u << ((param.id < 5 ? param.id : param.id - 4) - 1));
+    const auto port = param.port;
+    const uint32_t idx = feedback_id - feedback_base;
+    BSP_ASSERT(idx < std::size(devices[0]));
+    const size_t group = std::find(std::begin(ctrl_id_map), std::end(ctrl_id_map), ctrl_id) - ctrl_id_map;
+    BSP_ASSERT(group < group_count);
+    const uint8_t slot = (param.id - 1) % 4;
+    const uint8_t bit = 1U << slot;
     const unsigned long state = bsp_sys_enter_critical();
-    const bool slot_conflict = (ctrl_slot_used[param.port][cid] & slot_bit) != 0;
-    if (!slot_conflict) {
-        ctrl_slot_used[param.port][cid] |= slot_bit;
-        ctrl_id_used[param.port][cid] = true;
-    }
+    BSP_ASSERT(devices[port][idx] == nullptr);
+    BSP_ASSERT(device_count[port] < DJI_MOTOR_LIMIT);
+    BSP_ASSERT((ctrl_slots[port][group] & bit) == 0);
+    tx = &can_tx_buf[port][group][slot * 2];
+    init_ms = bsp_time_get_ms();
+    devices[port][idx] = this;
+    ++device_count[port];
+    ctrl_slots[port][group] |= bit;
     bsp_sys_exit_critical(state);
-    BSP_ASSERT(!slot_conflict);
-    BSP_ASSERT(registry.add(param.port, this));
-    registered = true;
 
+    BSP_ASSERT(bsp_can_set_callback(port, feedback_id, decoder) == BSP_STATUS_OK);
     vTaskSuspendAll();
-    if (!inited) {
+    if (task_handle == nullptr) {
         task_handle = xTaskCreateStatic(
             task, "motor::dji", TASK_STACK_SIZE, nullptr,
-            osPriorityRealtime, task_stack, &task_buffer
+            osPriorityHigh, task_stack, &task_buffer
         );
-        inited = task_handle != nullptr;
     }
     (void) xTaskResumeAll();
-    BSP_ASSERT(inited);
-
-    BSP_ASSERT(bsp_can_set_callback(param.port, feedback_id, decoder) == BSP_STATUS_OK);
+    BSP_ASSERT(task_handle != nullptr);
     enable();
     logger::info("motor '%s' inited", name);
 }
+
 void dji::check_timeout(uint32_t cur_ms) {
     if (timeout_ms == -1) return;
-    const auto limit = static_cast<uint32_t>(timeout_ms);
     const unsigned long state = bsp_sys_enter_critical();
-    if (output != 0 &&
-        (!feedback_received ||
-         cur_ms - feedback.timestamp > limit ||
-         cur_ms - lst_update_time    > limit)) {
-        clear_output();
-    }
+    check_timeout_locked(cur_ms);
     bsp_sys_exit_critical(state);
 }
 
-static void task(void* args) {
+void dji::check_timeout_locked(uint32_t now_ms) {
+    const auto limit = static_cast<uint32_t>(timeout_ms);
+    const uint32_t last_rx = feedback_received ? feedback.timestamp : init_ms;
+    if (output != 0 && (now_ms - last_rx > limit || now_ms - lst_update_time > limit)) {
+        clear_output();
+    }
+}
+
+void dji::task(void*) {
     logger::info("module inited");
     TickType_t lst_wkup = xTaskGetTickCount();
     for (;;) {
         for (uint8_t i = 0; i < BSP_CAN_DEVICE_COUNT; i++) {
-            const uint8_t dev_cnt = registry.cnt[i];
-            if (!dev_cnt) continue;
-            const uint32_t cur_ms = bsp_time_get_ms();
-            for (uint8_t j = 0; j < dev_cnt; j++) {
-                const auto p = registry.devices[i][j];
-                if (p != nullptr) p->check_timeout(cur_ms);
-            }
-            for (uint8_t j = 0; j < ID_COUNT; j++) {
-                if (!ctrl_id_used[i][j]) continue;
-                uint8_t frame[8];
+            if (!device_count[i]) continue;
+            for (auto* motor : devices[i]) {
+                if (motor == nullptr || motor->timeout_ms == -1) continue;
                 const unsigned long state = bsp_sys_enter_critical();
-                std::memcpy(frame, can_tx_buf[i][j], sizeof(frame));
+                motor->check_timeout_locked(bsp_time_get_ms());
                 bsp_sys_exit_critical(state);
-                bsp_can_send(static_cast<bsp_can_e>(i), ctrl_id_map[j], frame, 8);
+            }
+            for (size_t j = 0; j < group_count; ++j) {
+                if (!ctrl_slots[i][j]) continue;
+                (void) bsp_can_send(static_cast<bsp_can_e>(i), ctrl_id_map[j], can_tx_buf[i][j], 8);
             }
         }
         vTaskDelayUntil(&lst_wkup, pdMS_TO_TICKS(1));
