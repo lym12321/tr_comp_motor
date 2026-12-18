@@ -127,7 +127,7 @@ void dm::decoder(bsp_can_e device, uint32_t id, const uint8_t *data, size_t len)
 
     const auto para = p->get_param();
     const uint8_t payload_id = data[0] & 0x0f;
-    if (payload_id != (para->slave_id & 0x0f)) return;
+    if (payload_id != para->slave_id) return;
 
     const auto s = data;
     feedback_t next{};
@@ -160,6 +160,7 @@ void dm::init() {
         param.v_max > 0.f && param.t_max > 0.f
     );
     BSP_ASSERT(0 <= param.port && param.port < BSP_CAN_DEVICE_COUNT);
+    BSP_ASSERT(param.slave_id <= 0x0f);
     BSP_ASSERT(param.mode == MIT || param.mode == POSITION_SPEED || param.mode == SPEED);
     const unsigned long state = bsp_sys_enter_critical();
     auto &list = devices[param.port];
